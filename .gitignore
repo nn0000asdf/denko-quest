@@ -44,4 +44,6 @@ next-env.d.ts
 /work-dev.log
 /work-dev.err.log
 /work-dev.pid
+/work-runtime.out.log
+/work-runtime.err.log
 /tsconfig.tsbuildinfo
