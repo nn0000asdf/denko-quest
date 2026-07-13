@@ -2,6 +2,7 @@
   "name": "denko-quest-trial",
   "version": "0.1.0",
   "private": true,
+  "description": "第二種電気工事士の50問CBT・苦手分析・クラウド同期に対応した個人学習アプリ",
   "engines": {
     "node": ">=22.13.0"
   },

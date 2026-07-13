@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { categoryOrder, questions, type Category, type Question } from "./questions";
+import { categoryOrder, questions, type Question } from "./questions";
 
 type View = "home" | "exam" | "result" | "review" | "analysis" | "book" | "settings";
 type Mode = "diagnostic" | "daily" | "cbt";
@@ -14,7 +14,21 @@ type Attempt = {
   answers: Record<number, number>;
   confidence: Record<number, Confidence>;
   times: Record<number, number>;
+  memos?: Record<number, string>;
   score: number;
+};
+
+type ExamDraft = {
+  updatedAt: string;
+  mode: Mode;
+  questionIds: number[];
+  answers: Record<number, number>;
+  confidence: Record<number, Confidence>;
+  flagged: number[];
+  memos: Record<number, string>;
+  times: Record<number, number>;
+  current: number;
+  deadline: number;
 };
 
 type Profile = {
@@ -24,7 +38,11 @@ type Profile = {
   streak: number;
   mute: boolean;
   attempts: Attempt[];
+  draft: ExamDraft | null;
+  updatedAt: string;
 };
+
+type SyncStatus = "checking" | "guest" | "syncing" | "synced" | "error";
 
 const initialProfile: Profile = {
   xp: 0,
@@ -33,9 +51,49 @@ const initialProfile: Profile = {
   streak: 0,
   mute: true,
   attempts: [],
+  draft: null,
+  updatedAt: "1970-01-01T00:00:00.000Z",
 };
 
 const storageKey = "denko-quest-profile-v1";
+
+function normalizeProfile(value: unknown): Profile {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { ...initialProfile };
+  const candidate = value as Partial<Profile>;
+  return {
+    ...initialProfile,
+    ...candidate,
+    attempts: Array.isArray(candidate.attempts) ? candidate.attempts : [],
+    draft: candidate.draft && typeof candidate.draft === "object" ? candidate.draft : null,
+    updatedAt: typeof candidate.updatedAt === "string" ? candidate.updatedAt : initialProfile.updatedAt,
+  };
+}
+
+function touched(profile: Profile): Profile {
+  return { ...profile, updatedAt: new Date().toISOString() };
+}
+
+function mergeProfiles(local: Profile, remote: Profile): Profile {
+  const attempts = new Map<string, Attempt>();
+  for (const attempt of [...remote.attempts, ...local.attempts]) {
+    attempts.set(`${attempt.date}:${attempt.mode}:${attempt.questionIds.join(",")}`, attempt);
+  }
+  const localTime = Date.parse(local.updatedAt) || 0;
+  const remoteTime = Date.parse(remote.updatedAt) || 0;
+  const newest = localTime >= remoteTime ? local : remote;
+  const localDraftTime = Date.parse(local.draft?.updatedAt || "") || 0;
+  const remoteDraftTime = Date.parse(remote.draft?.updatedAt || "") || 0;
+  return {
+    xp: Math.max(local.xp, remote.xp),
+    coins: Math.max(local.coins, remote.coins),
+    restoration: Math.max(local.restoration, remote.restoration),
+    streak: Math.max(local.streak, remote.streak),
+    mute: newest.mute,
+    attempts: [...attempts.values()].sort((a, b) => a.date.localeCompare(b.date)),
+    draft: localDraftTime >= remoteDraftTime ? local.draft : remote.draft,
+    updatedAt: new Date(Math.max(localTime, remoteTime) || Date.now()).toISOString(),
+  };
+}
 
 function scoreOf(qs: Question[], answers: Record<number, number>) {
   return qs.reduce((sum, q) => sum + (answers[q.id] === q.answer ? 1 : 0), 0);
@@ -131,6 +189,7 @@ export default function Home() {
   const [memos, setMemos] = useState<Record<number, string>>({});
   const [times, setTimes] = useState<Record<number, number>>({});
   const [remaining, setRemaining] = useState(120 * 60);
+  const [examDeadline, setExamDeadline] = useState(0);
   const [showGrid, setShowGrid] = useState(false);
   const [reviewIndex, setReviewIndex] = useState(0);
   const [explainTab, setExplainTab] = useState<"normal" | "easy" | "detail" | "trap" | "visual" | "memory">("normal");
@@ -138,20 +197,41 @@ export default function Home() {
   const [similarAnswer, setSimilarAnswer] = useState<number | null>(null);
   const [calcOpen, setCalcOpen] = useState(false);
   const [calcText, setCalcText] = useState("");
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>("checking");
+  const [syncUser, setSyncUser] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const enteredAt = useRef(Date.now());
   const importRef = useRef<HTMLInputElement>(null);
+  const profileRef = useRef(profile);
+  const cloudVersionRef = useRef(0);
+  const syncUserRef = useRef<string | null>(null);
+  const syncingRef = useRef(false);
 
   useEffect(() => {
-    const raw = localStorage.getItem(storageKey);
-    if (raw) {
-      try { setProfile({ ...initialProfile, ...JSON.parse(raw) }); } catch { /* ignore broken local data */ }
-    }
-    setLoaded(true);
+    const timer = window.setTimeout(() => {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) try { setProfile(normalizeProfile(JSON.parse(raw))); } catch { /* ignore broken local data */ }
+      setLoaded(true);
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   useEffect(() => {
-    if (loaded) localStorage.setItem(storageKey, JSON.stringify(profile));
+    profileRef.current = profile;
+    if (!loaded) return;
+    localStorage.setItem(storageKey, JSON.stringify(profile));
+    if (!syncUserRef.current) return;
+    const timer = window.setTimeout(() => void pushCloudProfile(profile), 1200);
+    return () => window.clearTimeout(timer);
   }, [profile, loaded]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    void pullCloudProfile();
+    const refresh = () => { if (document.visibilityState === "visible") void pullCloudProfile(); };
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [loaded]);
 
   useEffect(() => {
     if (view !== "exam") return;
@@ -167,9 +247,24 @@ export default function Home() {
     enteredAt.current = Date.now();
   }, [current]);
 
+  useEffect(() => {
+    if (!loaded || view !== "exam" || !examDeadline || !examQuestions.length) return;
+    const draft: ExamDraft = {
+      updatedAt: new Date().toISOString(), mode, questionIds: examQuestions.map((q) => q.id),
+      answers, confidence, flagged, memos, times, current, deadline: examDeadline,
+    };
+    const timer = window.setTimeout(() => {
+      setProfile((previous) => JSON.stringify(previous.draft) === JSON.stringify(draft)
+        ? previous
+        : touched({ ...previous, draft }));
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [loaded, view, mode, examQuestions, current, answers, confidence, flagged, memos, times, examDeadline]);
+
   const lastAttempt = profile.attempts.at(-1);
   const level = levelFromXp(profile.xp);
   const levelProgress = profile.xp % 400;
+  const syncLabel = syncStatus === "checking" ? "確認中" : syncStatus === "syncing" ? "同期中" : syncStatus === "synced" ? "同期済み" : syncStatus === "error" ? "再接続待ち" : "端末保存";
 
   const currentQuestion = examQuestions[current];
   const wrongQuestions = useMemo(() => {
@@ -177,10 +272,74 @@ export default function Home() {
     return questions.filter((q) => lastAttempt.questionIds.includes(q.id) && lastAttempt.answers[q.id] !== q.answer);
   }, [lastAttempt]);
 
+  async function pullCloudProfile() {
+    if (syncingRef.current) return;
+    setSyncStatus((status) => status === "guest" ? "checking" : "syncing");
+    try {
+      const response = await fetch("/api/sync/profile", { credentials: "same-origin", cache: "no-store" });
+      if (response.status === 401) {
+        syncUserRef.current = null;
+        setSyncUser(null);
+        setSyncStatus("guest");
+        return;
+      }
+      if (!response.ok) throw new Error("sync unavailable");
+      const result = await response.json() as { profile: unknown; version: number; updatedAt: string | null; user?: { login?: string } };
+      cloudVersionRef.current = result.version || 0;
+      const login = result.user?.login || "GitHub";
+      syncUserRef.current = login;
+      setSyncUser(login);
+      if (result.profile) {
+        const merged = mergeProfiles(profileRef.current, normalizeProfile(result.profile));
+        if (JSON.stringify(merged) !== JSON.stringify(profileRef.current)) setProfile(merged);
+      } else {
+        await pushCloudProfile(profileRef.current);
+      }
+      setLastSyncedAt(result.updatedAt || new Date().toISOString());
+      setSyncStatus("synced");
+    } catch {
+      setSyncStatus("error");
+    }
+  }
+
+  async function pushCloudProfile(nextProfile: Profile, retry = true) {
+    if (!syncUserRef.current || syncingRef.current) return;
+    syncingRef.current = true;
+    setSyncStatus("syncing");
+    try {
+      const response = await fetch("/api/sync/profile", {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-Denko-Sync": "1" },
+        body: JSON.stringify({ expectedVersion: cloudVersionRef.current, profile: nextProfile }),
+      });
+      const result = await response.json() as { profile?: unknown; version?: number; updatedAt?: string };
+      if (response.status === 409 && retry && result.profile) {
+        cloudVersionRef.current = result.version || 0;
+        const merged = mergeProfiles(nextProfile, normalizeProfile(result.profile));
+        setProfile(merged);
+        syncingRef.current = false;
+        await pushCloudProfile(merged, false);
+        return;
+      }
+      if (!response.ok) throw new Error("sync failed");
+      cloudVersionRef.current = result.version || cloudVersionRef.current + 1;
+      setLastSyncedAt(result.updatedAt || new Date().toISOString());
+      setSyncStatus("synced");
+    } catch {
+      setSyncStatus("error");
+    } finally {
+      syncingRef.current = false;
+    }
+  }
+
   function startExam(nextMode: Mode) {
+    if (profile.draft && view !== "exam" && !window.confirm("保存中の試験を終了して、新しい試験を始めますか？")) return;
     const picked = nextMode === "daily"
       ? [...wrongQuestions, ...questions.filter((q) => !wrongQuestions.some((w) => w.id === q.id))].slice(0, 12)
       : questions;
+    const duration = nextMode === "daily" ? 10 * 60 : 120 * 60;
+    const deadline = Date.now() + duration * 1000;
     setMode(nextMode);
     setExamQuestions(picked);
     setCurrent(0);
@@ -189,7 +348,35 @@ export default function Home() {
     setFlagged([]);
     setMemos({});
     setTimes({});
-    setRemaining(nextMode === "daily" ? 10 * 60 : 120 * 60);
+    setRemaining(duration);
+    setExamDeadline(deadline);
+    setShowGrid(false);
+    setView("exam");
+    enteredAt.current = Date.now();
+    setProfile((previous) => touched({
+      ...previous,
+      draft: {
+        updatedAt: new Date().toISOString(), mode: nextMode, questionIds: picked.map((q) => q.id),
+        answers: {}, confidence: {}, flagged: [], memos: {}, times: {}, current: 0, deadline,
+      },
+    }));
+  }
+
+  function resumeExam() {
+    const draft = profile.draft;
+    if (!draft) return;
+    const picked = draft.questionIds.map((id) => questions.find((q) => q.id === id)).filter((q): q is Question => !!q);
+    if (!picked.length) return;
+    setMode(draft.mode);
+    setExamQuestions(picked);
+    setCurrent(Math.max(0, Math.min(picked.length - 1, draft.current)));
+    setAnswers(draft.answers || {});
+    setConfidence(draft.confidence || {});
+    setFlagged(draft.flagged || []);
+    setMemos(draft.memos || {});
+    setTimes(draft.times || {});
+    setExamDeadline(draft.deadline);
+    setRemaining(Math.max(0, Math.ceil((draft.deadline - Date.now()) / 1000)));
     setShowGrid(false);
     setView("exam");
     enteredAt.current = Date.now();
@@ -208,28 +395,43 @@ export default function Home() {
   }
 
   function finishExam(force = false) {
-    if (currentQuestion) recordElapsed(currentQuestion.id);
     const unanswered = examQuestions.length - Object.keys(answers).length;
     if (!force && unanswered > 0 && !window.confirm(`未回答が${unanswered}問あります。採点しますか？`)) return;
+    const elapsed = currentQuestion ? Math.max(1, Math.round((Date.now() - enteredAt.current) / 1000)) : 0;
+    const finalTimes = currentQuestion ? { ...times, [currentQuestion.id]: (times[currentQuestion.id] || 0) + elapsed } : times;
+    setTimes(finalTimes);
     const score = scoreOf(examQuestions, answers);
     const attempt: Attempt = {
       date: new Date().toISOString(), mode,
-      questionIds: examQuestions.map((q) => q.id), answers, confidence, times, score,
+      questionIds: examQuestions.map((q) => q.id), answers, confidence, times: finalTimes, memos, score,
     };
     const earnedXp = score * 12 + (mode === "diagnostic" ? 100 : 30);
     const earnedCoins = score * 3;
     const restoration = Math.min(100, Math.max(profile.restoration, Math.round((score / examQuestions.length) * 100)));
-    setProfile((p) => ({
+    setProfile((p) => touched({
       ...p,
       xp: p.xp + earnedXp,
       coins: p.coins + earnedCoins,
       restoration,
       streak: Math.max(1, p.streak + (mode === "daily" ? 1 : 0)),
       attempts: [...p.attempts, attempt],
+      draft: null,
     }));
     playTone(profile.mute, score >= Math.ceil(examQuestions.length * 0.6) ? 880 : 440, 0.2);
     setReviewIndex(0);
     setView("result");
+  }
+
+  function pauseExam() {
+    const elapsed = currentQuestion ? Math.max(1, Math.round((Date.now() - enteredAt.current) / 1000)) : 0;
+    const finalTimes = currentQuestion ? { ...times, [currentQuestion.id]: (times[currentQuestion.id] || 0) + elapsed } : times;
+    const draft: ExamDraft = {
+      updatedAt: new Date().toISOString(), mode, questionIds: examQuestions.map((q) => q.id), answers,
+      confidence, flagged, memos, times: finalTimes, current, deadline: examDeadline,
+    };
+    setTimes(finalTimes);
+    setProfile((previous) => touched({ ...previous, draft }));
+    setView("home");
   }
 
   function selectAnswer(index: number) {
@@ -252,16 +454,22 @@ export default function Home() {
     reader.onload = () => {
       try {
         const next = JSON.parse(String(reader.result));
-        setProfile({ ...initialProfile, ...next });
+        setProfile(touched(normalizeProfile(next)));
         alert("学習履歴を復元しました。");
       } catch { alert("バックアップファイルを読み込めませんでした。"); }
     };
     reader.readAsText(file);
   }
 
-  function resetData() {
+  async function resetData() {
     if (!window.confirm("学習履歴をすべて初期化しますか？この操作は戻せません。")) return;
-    setProfile(initialProfile);
+    if (syncUserRef.current) {
+      try {
+        await fetch("/api/sync/profile", { method: "DELETE", credentials: "same-origin", headers: { "X-Denko-Sync": "1" } });
+        cloudVersionRef.current = 0;
+      } catch { /* local reset still proceeds */ }
+    }
+    setProfile(touched({ ...initialProfile }));
     localStorage.removeItem(storageKey);
     setView("home");
   }
@@ -306,7 +514,7 @@ export default function Home() {
       <main className="cbt-shell">
         <header className="cbt-header">
           <div><strong>第二種電気工事士 学科試験</strong><span>{mode === "daily" ? "10分クエスト" : "CBT試用版"}</span></div>
-          <button className="timer" aria-label="残り時間">残り {formatTime(remaining)}</button>
+          <div className="cbt-head-actions"><button className="pause-exam" onClick={pauseExam}>中断・保存</button><button className="timer" aria-label="残り時間">残り {formatTime(remaining)}</button></div>
         </header>
         <div className="cbt-layout">
           <section className="question-panel">
@@ -445,7 +653,16 @@ export default function Home() {
 
   if (view === "settings") {
     return (
-      <main className="app-shell simple-page"><Header profile={profile} setProfile={setProfile} setView={setView} /><section className="page-heading"><small>CONTROL ROOM</small><h1>設定・バックアップ</h1></section><section className="settings-list panel"><button onClick={() => setProfile((p) => ({ ...p, mute: !p.mute }))}><span>効果音</span><strong>{profile.mute ? "消音中" : "ON"}</strong></button><button onClick={exportBackup}><span>学習履歴を保存</span><strong>書き出す</strong></button><button onClick={() => importRef.current?.click()}><span>学習履歴を復元</span><strong>読み込む</strong></button><input ref={importRef} type="file" accept="application/json" hidden onChange={(e) => e.target.files?.[0] && importBackup(e.target.files[0])} /><button className="danger" onClick={resetData}><span>最初からやり直す</span><strong>初期化</strong></button></section><button className="secondary-action" onClick={() => setView("home")}>ホームへ戻る</button></main>
+      <main className="app-shell simple-page">
+        <Header profile={profile} setProfile={setProfile} setView={setView} />
+        <section className="page-heading"><small>CONTROL ROOM</small><h1>設定・バックアップ</h1></section>
+        <section className={`sync-panel panel ${syncStatus}`}>
+          <div className="sync-title"><span className="sync-mark">↻</span><div><small>CLOUD LINK</small><h2>{syncLabel}</h2></div></div>
+          {syncUser ? <><p><strong>@{syncUser}</strong> としてiPhone・PC間で学習記録を共有しています。</p><div className="sync-meta"><span>{lastSyncedAt ? `最終同期 ${new Date(lastSyncedAt).toLocaleString("ja-JP")}` : "初回同期を準備中"}</span></div><div className="sync-actions"><button onClick={() => void pullCloudProfile()}>今すぐ同期</button><button onClick={() => { window.location.href = "/api/auth/logout"; }}>ログアウト</button></div></> : <><p>GitHubの所有者アカウントでログインすると、解答途中を含む全記録を同期できます。</p><button className="primary-action sync-login" onClick={() => { window.location.href = "/api/auth/login"; }}>GitHubで同期する</button></>}
+        </section>
+        <section className="settings-list panel"><button onClick={() => setProfile((p) => touched({ ...p, mute: !p.mute }))}><span>効果音</span><strong>{profile.mute ? "消音中" : "ON"}</strong></button><button onClick={exportBackup}><span>学習履歴を保存</span><strong>書き出す</strong></button><button onClick={() => importRef.current?.click()}><span>学習履歴を復元</span><strong>読み込む</strong></button><input ref={importRef} type="file" accept="application/json" hidden onChange={(e) => e.target.files?.[0] && importBackup(e.target.files[0])} /><button className="danger" onClick={() => void resetData()}><span>端末・クラウドの全記録</span><strong>初期化</strong></button></section>
+        <button className="secondary-action" onClick={() => setView("home")}>ホームへ戻る</button>
+      </main>
     );
   }
 
@@ -458,6 +675,8 @@ export default function Home() {
         <Avatar level={level} />
         <div className="xp-strip"><strong>Lv.{level}</strong><div><i style={{ width: `${(levelProgress / 400) * 100}%` }} /></div><span>{levelProgress}/400</span></div>
       </section>
+      <section className={`cloud-strip ${syncStatus}`}><span className="sync-mark">↻</span><div><strong>{syncUser ? `@${syncUser}・${syncLabel}` : "この端末に保存中"}</strong><small>{syncUser ? "学習記録は自動で共有されます" : "設定からGitHub同期を有効にできます"}</small></div><button onClick={() => setView("settings")}>設定</button></section>
+      {profile.draft && <section className="resume-mission panel"><div><small>MISSION ON HOLD</small><h2>途中の試験を再開</h2><p>{profile.draft.questionIds.length}問・問題{profile.draft.current + 1}から続けられます。</p></div><button className="primary-action" onClick={resumeExam}>続きから始める</button></section>}
       <section className="mission panel">
         <div className="mission-top"><span>TODAY&apos;S MISSION</span><em>{lastAttempt ? "約10分" : "50問・120分"}</em></div>
         <h2>{lastAttempt ? "今日の10分クエスト" : "初回実力診断CBT"}</h2>
@@ -478,6 +697,6 @@ export default function Home() {
 
 function Header({ profile, setProfile, setView }: { profile: Profile; setProfile: React.Dispatch<React.SetStateAction<Profile>>; setView: (v: View) => void }) {
   return (
-    <header className="topbar"><button className="brand" onClick={() => setView("home")}><BoltIcon /><span><small>VOLT CITY</small><strong>電工クエスト</strong></span></button><div className="top-actions"><span className="coin">● {profile.coins}</span><button className="sound" onClick={() => setProfile((p) => ({ ...p, mute: !p.mute }))} aria-label={profile.mute ? "効果音をオンにする" : "消音する"}>{profile.mute ? "◧" : "◖"}</button><button className="gear" onClick={() => setView("settings")} aria-label="設定">⚙</button></div></header>
+    <header className="topbar"><button className="brand" onClick={() => setView("home")}><BoltIcon /><span><small>VOLT CITY</small><strong>電工クエスト</strong></span></button><div className="top-actions"><span className="coin">● {profile.coins}</span><button className="sound" onClick={() => setProfile((p) => touched({ ...p, mute: !p.mute }))} aria-label={profile.mute ? "効果音をオンにする" : "消音する"}>{profile.mute ? "◧" : "◖"}</button><button className="gear" onClick={() => setView("settings")} aria-label="設定">⚙</button></div></header>
   );
 }

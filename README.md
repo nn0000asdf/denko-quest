@@ -1,98 +1,39 @@
-# vinext-starter
+# 電工クエスト
 
-A clean full-stack starter running on
-[vinext](https://github.com/cloudflare/vinext), with optional Cloudflare D1 and
-Drizzle support.
+第二種電気工事士・学科試験の個人学習用CBTアプリです。試用版には、一般問題30問と配線図問題20問の合計50問を収録しています。
 
-## Prerequisites
+## 主な機能
 
-- Node.js `>=22.13.0`
+- 50問・120分の本番形式CBT
+- 10分クエストと苦手分野の自動組み替え
+- 全問にヒント、通常解説、やさしい解説、詳しい解説、ひっかけ対策、覚え方を収録
+- 正答率、回答時間、確信度を使った得意・不得意分析
+- メモ、電卓、見直しフラグ、効果音、成長する作業員キャラクター
+- 試験途中の自動保存と再開
+- GitHub所有者ログイン時のiPhone・PC間クラウド同期
 
-## Quick Start
+## データの扱い
+
+ログインしなくてもすぐに利用でき、学習記録はその端末のブラウザ内に保存されます。所有者がGitHubでログインした場合だけ、Cloudflare D1へ学習記録を同期します。GitHubのアクセストークンは保存せず、ログイン確認後に30日間有効な署名済みセッションを使用します。
+
+## 開発
+
+必要環境は Node.js 22.13 以上です。
 
 ```bash
 npm install
 npm run dev
-npm run build
+npm test
 ```
 
-This starter does not use `wrangler.jsonc`.
+データベース変更後は `npm run db:generate` でマイグレーションを作成します。本番用の値と秘密情報はリポジトリへ保存せず、Cloudflareの環境変数・Secretsに設定します。
 
-## Included Shape
+## 収録問題について
 
-- edit site code under `app/`
-- `.openai/hosting.json` declares optional Sites D1 and R2 bindings
-- `vite.config.ts` simulates declared bindings for local development
-- `db/schema.ts` starts intentionally empty
-- `examples/d1/` contains an optional D1 example surface
-- `drizzle.config.ts` supports local migration generation when needed
+問題と解説は公式出題範囲を参考に独自作成した学習用コンテンツです。実際の試験問題の転載ではありません。法令・試験制度・出題範囲は変更されることがあるため、受験前には必ず最新の公式情報も確認してください。
 
-## Workspace Auth Headers
+## 権利
 
-OpenAI workspace sites can read the current user's email from
-`oai-authenticated-user-email`.
+Copyright © 2026 nn0000ASDF. All rights reserved.
 
-SIWC-authenticated workspace sites may also receive
-`oai-authenticated-user-full-name` when the user's SIWC profile has a non-empty
-`name` claim. The full-name value is percent-encoded UTF-8 and is accompanied by
-`oai-authenticated-user-full-name-encoding: percent-encoded-utf-8`.
-
-Treat the full name as optional and fall back to email when it is absent:
-
-```tsx
-import { headers } from "next/headers";
-
-export default async function Home() {
-  const requestHeaders = await headers();
-  const email = requestHeaders.get("oai-authenticated-user-email");
-  const encodedFullName = requestHeaders.get("oai-authenticated-user-full-name");
-  const fullName =
-    encodedFullName &&
-    requestHeaders.get("oai-authenticated-user-full-name-encoding") ===
-      "percent-encoded-utf-8"
-      ? decodeURIComponent(encodedFullName)
-      : null;
-
-  const displayName = fullName ?? email;
-  // ...
-}
-```
-
-## Optional Dispatch-Owned ChatGPT Sign-In
-
-Import the ready-to-use helpers from `app/chatgpt-auth.ts` when the site needs
-optional or required ChatGPT sign-in:
-
-- Use `getChatGPTUser()` for optional signed-in UI.
-- Use `requireChatGPTUser(returnTo)` for server-rendered pages that should send
-  anonymous visitors through Sign in with ChatGPT.
-- Use `chatGPTSignInPath(returnTo)` and `chatGPTSignOutPath(returnTo)` for
-  browser links or actions.
-- Pass a same-origin relative `returnTo` path for the destination after sign-in
-  or sign-out. The helper validates and safely encodes it.
-- Mark protected pages with `export const dynamic = "force-dynamic"` because
-  they depend on per-request identity headers.
-
-Dispatch owns `/signin-with-chatgpt`, `/signout-with-chatgpt`, `/callback`, the
-OAuth cookies, and identity header injection. Do not implement app routes for
-those reserved paths. Routes that do not import and call the helper remain
-anonymous-compatible.
-
-SIWC establishes identity only; it does not prove workspace membership. Use the
-Sites hosting platform's access policy controls for workspace-wide restrictions,
-or enforce explicit server-side membership or allowlist checks.
-
-Use SIWC for account pages, user-specific dashboards, saved records, and write
-actions tied to the current ChatGPT user. Leave public content anonymous.
-
-## Useful Commands
-
-- `npm run dev`: start local development
-- `npm run build`: verify the vinext build output
-- `npm test`: build the starter and verify its rendered loading skeleton
-- `npm run db:generate`: generate Drizzle migrations after schema changes
-
-## Learn More
-
-- [vinext Documentation](https://github.com/cloudflare/vinext)
-- [Drizzle D1 Guide](https://orm.drizzle.team/docs/get-started/d1-new)
+このリポジトリにはオープンソースライセンスを付与していません。公開されているソースコードや問題文を、許可なく複製・再配布・商用利用することはできません。

@@ -39,3 +39,20 @@ test("ships fifty annotated questions across all official subjects", async () =>
     assert.ok((source.match(new RegExp(`\\b${field}:`, "g")) ?? []).length >= 50);
   }
 });
+
+test("includes resumable CBT and owner-only cloud sync safeguards", async () => {
+  const page = await readFile(new URL("../app/page.tsx", import.meta.url), "utf8");
+  const auth = await readFile(new URL("../worker/auth.ts", import.meta.url), "utf8");
+  const profile = await readFile(new URL("../worker/profile.ts", import.meta.url), "utf8");
+  const migration = await readFile(new URL("../drizzle/0000_wonderful_liz_osborn.sql", import.meta.url), "utf8");
+
+  assert.match(page, /type ExamDraft/);
+  assert.match(page, /途中の試験を再開/);
+  assert.match(page, /X-Denko-Sync/);
+  assert.match(auth, /code_challenge_method/);
+  assert.match(auth, /OWNER_GITHUB_LOGIN/);
+  assert.match(auth, /HttpOnly; Secure; SameSite=Lax/);
+  assert.match(profile, /expectedVersion/);
+  assert.match(profile, /x-denko-sync/);
+  assert.match(migration, /CREATE TABLE `learning_profiles`/);
+});
